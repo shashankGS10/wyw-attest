@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate action.yml syntax
+        run: |
+          python3 -c "import yaml, sys; yaml.safe_load(open('action.yml'))" && echo "action.yml is valid YAML"
+
+      - name: Dry-run self-test
+        uses: ./
+        with:
+          wyw_api_url: 'https://api.whatisyourworth.dev'
+          wyw_api_token: 'test-token'
+          dry_run: 'true'
+        # This only runs on pull_request closed+merged events,
+        # so on push/PR-open it will exit early via the trigger guard.
+        continue-on-error: true

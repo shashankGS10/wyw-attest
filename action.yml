@@ -1,0 +1,160 @@
+name: 'WYW Skill Attest'
+description: >
+  Submits a merged PR to the WYW (What's Your Worth) attestation engine.
+  Awards Koku, updates the developer's worth score, and links the proof to a Golden Path node.
+
+author: 'WYW Platform <platform@whatisyourworth.dev>'
+
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  wyw_api_url:
+    description: 'Base URL of the WYW API (e.g. https://api.whatisyourworth.dev)'
+    required: true
+  wyw_api_token:
+    description: 'Service-to-service JWT or API key. Store in GitHub Secrets.'
+    required: true
+  github_token:
+    description: 'GITHUB_TOKEN for reading PR metadata (read:pull_requests scope).'
+    required: false
+    default: ${{ github.token }}
+  node_id:
+    description: >
+      Optional Golden Path node override (e.g. M-05).
+      If omitted, the action extracts [M-XX] from the PR title automatically.
+    required: false
+    default: ''
+  dry_run:
+    description: 'Set to "true" to validate payload without submitting to WYW.'
+    required: false
+    default: 'false'
+
+outputs:
+  attestation_id:
+    description: 'UUID of the created attestation record in WYW.'
+    value: ${{ steps.attest.outputs.attestation_id }}
+  node_id:
+    description: 'The Golden Path node this PR was mapped to.'
+    value: ${{ steps.attest.outputs.node_id }}
+  valuation_delta:
+    description: 'Market value delta (₹) awarded for this attestation.'
+    value: ${{ steps.attest.outputs.valuation_delta }}
+  status:
+    description: 'STRIKE_VERIFIED | USER_NOT_FOUND | NODE_NOT_MAPPED | DRY_RUN'
+    value: ${{ steps.attest.outputs.status }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Validate trigger
+      shell: bash
+      run: |
+        if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+          echo "::warning::wyw-attest only runs on pull_request events. Skipping."
+          exit 0
+        fi
+        if [[ "${{ github.event.action }}" != "closed" ]]; then
+          echo "::notice::PR not closed yet — nothing to attest. Skipping."
+          exit 0
+        fi
+        if [[ "${{ github.event.pull_request.merged }}" != "true" ]]; then
+          echo "::notice::PR closed without merge — no attestation awarded. Skipping."
+          exit 0
+        fi
+
+    - name: Extract PR metadata
+      id: meta
+      shell: bash
+      run: |
+        PR_TITLE="${{ github.event.pull_request.title }}"
+        PR_NUMBER="${{ github.event.pull_request.number }}"
+        GITHUB_LOGIN="${{ github.event.pull_request.user.login }}"
+        GITHUB_ID="${{ github.event.pull_request.user.id }}"
+
+        # Extract [M-XX] tag from PR title
+        NODE_OVERRIDE="${{ inputs.node_id }}"
+        if [[ -n "$NODE_OVERRIDE" ]]; then
+          NODE_ID="$NODE_OVERRIDE"
+        else
+          NODE_ID=$(echo "$PR_TITLE" | grep -oP '(?<=\[M-)\d+(?=\])' | head -1)
+          if [[ -n "$NODE_ID" ]]; then
+            NODE_ID="M-${NODE_ID}"
+          fi
+        fi
+
+        echo "pr_title=$PR_TITLE"       >> "$GITHUB_OUTPUT"
+        echo "pr_number=$PR_NUMBER"     >> "$GITHUB_OUTPUT"
+        echo "github_login=$GITHUB_LOGIN" >> "$GITHUB_OUTPUT"
+        echo "github_id=$GITHUB_ID"     >> "$GITHUB_OUTPUT"
+        echo "node_id=$NODE_ID"         >> "$GITHUB_OUTPUT"
+        echo "delivery_id=${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+
+    - name: Submit attestation to WYW
+      id: attest
+      shell: bash
+      env:
+        WYW_API_URL: ${{ inputs.wyw_api_url }}
+        WYW_API_TOKEN: ${{ inputs.wyw_api_token }}
+      run: |
+        DRY_RUN="${{ inputs.dry_run }}"
+        NODE_ID="${{ steps.meta.outputs.node_id }}"
+
+        PAYLOAD=$(cat <<EOF
+        {
+          "action": "closed",
+          "pull_request": {
+            "id": ${{ github.event.pull_request.id }},
+            "title": "${{ steps.meta.outputs.pr_title }}",
+            "merged": true,
+            "user": {
+              "login": "${{ steps.meta.outputs.github_login }}",
+              "id": ${{ steps.meta.outputs.github_id }}
+            }
+          }
+        }
+        EOF
+        )
+
+        if [[ "$DRY_RUN" == "true" ]]; then
+          echo "::notice::DRY RUN — payload validated, not submitted to WYW."
+          echo "attestation_id="              >> "$GITHUB_OUTPUT"
+          echo "node_id=$NODE_ID"             >> "$GITHUB_OUTPUT"
+          echo "valuation_delta=0"            >> "$GITHUB_OUTPUT"
+          echo "status=DRY_RUN"               >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        RESPONSE=$(curl -s -w "\n%{http_code}" \
+          -X POST "${WYW_API_URL}/integrations/github/webhook" \
+          -H "Content-Type: application/json" \
+          -H "Authorization: Bearer ${WYW_API_TOKEN}" \
+          -H "X-GitHub-Delivery: ${{ steps.meta.outputs.delivery_id }}" \
+          -H "X-WYW-Source: github-action" \
+          -d "$PAYLOAD")
+
+        HTTP_BODY=$(echo "$RESPONSE" | head -n -1)
+        HTTP_CODE=$(echo "$RESPONSE" | tail -n 1)
+
+        if [[ "$HTTP_CODE" -lt 200 || "$HTTP_CODE" -ge 300 ]]; then
+          echo "::error::WYW API returned HTTP $HTTP_CODE: $HTTP_BODY"
+          exit 1
+        fi
+
+        STATUS=$(echo "$HTTP_BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('status',''))")
+        ATTEST_ID=$(echo "$HTTP_BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('attestationId',''))" 2>/dev/null || true)
+        DELTA=$(echo "$HTTP_BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('valuationDelta',0))" 2>/dev/null || echo "0")
+
+        echo "attestation_id=$ATTEST_ID"   >> "$GITHUB_OUTPUT"
+        echo "node_id=$NODE_ID"            >> "$GITHUB_OUTPUT"
+        echo "valuation_delta=$DELTA"      >> "$GITHUB_OUTPUT"
+        echo "status=$STATUS"              >> "$GITHUB_OUTPUT"
+
+        if [[ "$STATUS" == "STRIKE_VERIFIED" ]]; then
+          echo "::notice::WYW Attestation VERIFIED — Node: $NODE_ID | Delta: ₹$DELTA"
+        elif [[ "$STATUS" == "USER_NOT_FOUND" ]]; then
+          echo "::warning::GitHub user '${{ steps.meta.outputs.github_login }}' not found in WYW. Connect your account at whatisyourworth.dev/settings/integrations."
+        elif [[ "$STATUS" == "INGESTED" ]]; then
+          echo "::notice::PR ingested but no node mapping found. Tag PRs with [M-XX] to link to Golden Path nodes."
+        fi

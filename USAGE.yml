@@ -1,0 +1,24 @@
+# Drop this file into your repo at .github/workflows/wyw-attest.yml
+# It will automatically submit merged PRs to WYW for skill attestation.
+
+name: WYW Skill Attestation
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  attest:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Attest PR to WYW
+        uses: shashankGS10/wyw-attest@v1
+        with:
+          wyw_api_url: ${{ secrets.WYW_API_URL }}
+          wyw_api_token: ${{ secrets.WYW_API_TOKEN }}
+          # Optional: override node mapping (default: auto-detect [M-XX] from PR title)
+          # node_id: 'M-05'

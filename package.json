@@ -1,0 +1,12 @@
+{
+  "name": "wyw-attest",
+  "version": "1.0.0",
+  "description": "GitHub Action for WYW (What's Your Worth) skill attestation",
+  "author": "shashankGS10",
+  "license": "MIT",
+  "keywords": ["github-action", "wyw", "skill-attestation", "developer-worth"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shashankGS10/wyw-attest"
+  }
+}
